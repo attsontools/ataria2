@@ -14,6 +14,7 @@ import {
 import Panel from './components/Panel.vue';
 import TaskRow from './components/TaskRow.vue';
 import { VideoActivationInbox } from './frontend/appActivation';
+import { createDownloadSettingsModel } from './frontend/downloadSettings';
 import {
   TaskEventBuffer,
   parseDownloadUrls,
@@ -27,6 +28,15 @@ import type {
 } from './frontend/host';
 
 const props = defineProps<{ host: DownloadHost }>();
+const {
+  value: githubAcceleratorUrl,
+  loading: settingsLoading,
+  saving: settingsSaving,
+  error: settingsError,
+  load: loadSettings,
+  save: saveSettings,
+  restoreDefault: restoreDefaultSettings
+} = createDownloadSettingsModel(props.host);
 
 const minSplitOptions = [
   { label: '1M', value: '1M' },
@@ -99,6 +109,7 @@ async function connect() {
   });
   try {
     await props.host.initialize(applyTheme);
+    void loadSettings();
     unsubscribe = props.host.subscribe((event) => {
       const merged = taskEvents.apply(tasks.value, event);
       tasks.value = merged.tasks;
@@ -165,7 +176,7 @@ async function startDownload() {
       tasks.value = reconcileStartedTask(
         tasks.value,
         taskEvents,
-        pendingTask(response.id, request, '任务已提交给 aria2')
+        pendingTask(response.id, request, '下载任务已提交')
       );
     }
     url.value = '';
@@ -220,7 +231,7 @@ async function retryTask(task: DownloadTask) {
     tasks.value = reconcileStartedTask(
       tasks.value,
       taskEvents,
-      pendingTask(response.id, request, '任务已重新提交给 aria2')
+      pendingTask(response.id, request, '下载任务已重新提交')
     );
   } catch (error) {
     noticeType.value = 'error';
@@ -289,8 +300,8 @@ function formatError(error: unknown): string {
     <main class="page">
       <header class="page-header">
         <div>
-          <h1>多线程下载工作台</h1>
-          <p>本机 aria2c 引擎，支持断点续传、分片、多连接和实时进度回传。</p>
+          <h1>下载工具</h1>
+          <p>支持批量下载、断点续传、多连接和实时进度，GitHub 直连失败时自动尝试加速。</p>
         </div>
         <div class="stats">
           <span class="stat active">进行中 <b>{{ activeCount }}</b></span>
@@ -330,6 +341,24 @@ function formatError(error: unknown): string {
               {{ submitting ? '正在创建...' : '开始下载' }}
             </n-button>
           </form>
+          <section class="settings" aria-label="下载设置">
+            <h2>下载设置</h2>
+            <form class="form" @submit.prevent="saveSettings">
+              <label class="field">
+                <span>GitHub 加速地址</span>
+                <n-input v-model:value="githubAcceleratorUrl" placeholder="https://gh-proxy.com/" :disabled="connecting || settingsLoading || settingsSaving" />
+              </label>
+              <p class="settings-hint">GitHub 下载直连失败时自动尝试加速；留空可关闭。</p>
+              <div class="settings-actions">
+                <n-button size="small" secondary attr-type="submit" :loading="settingsSaving" :disabled="connecting || settingsLoading || settingsSaving">保存</n-button>
+                <n-button size="small" quaternary :disabled="connecting || settingsLoading || settingsSaving" @click="restoreDefaultSettings">恢复默认</n-button>
+                <span v-if="settingsLoading" class="settings-hint" role="status">正在读取设置</span>
+              </div>
+            </form>
+            <n-alert v-if="settingsError" type="error" :bordered="false" class="settings-error">
+              <div class="notice-content"><span>{{ settingsError }}</span><n-button size="tiny" secondary :disabled="connecting || settingsLoading || settingsSaving" @click="loadSettings">重试读取</n-button></div>
+            </n-alert>
+          </section>
         </Panel>
 
         <Panel title="任务队列">
@@ -365,6 +394,11 @@ function formatError(error: unknown): string {
 .workbench { display: grid; grid-template-columns: minmax(360px, 1.1fr) minmax(340px, 1fr); gap: 16px; }
 .workbench.muted { opacity: 0.72; }
 .form { display: grid; gap: 12px; }
+.settings { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.settings h2 { margin: 0 0 12px; font-size: var(--fs-sm); font-weight: 500; }
+.settings-hint { margin: 0; color: var(--text-muted); font-size: var(--fs-xs); }
+.settings-actions { display: flex; align-items: center; gap: 8px; }
+.settings-error { margin-top: 12px; }
 .field { display: grid; gap: 5px; min-width: 0; }
 .field > span { color: var(--text-muted); font-size: var(--fs-xxs); }
 .field :deep(.n-input-number) { width: 100%; }

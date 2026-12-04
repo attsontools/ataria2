@@ -11,7 +11,7 @@ import {
   resolveReleaseTarget
 } from '../scripts/package-plugin.mjs';
 
-describe('Aria2 plugin package contract', () => {
+describe('download tool plugin package contract', () => {
   it('uses only theme and download domain permissions', () => {
     const target = resolveReleaseTarget('x86_64-unknown-linux-gnu');
     const files = {
@@ -30,6 +30,8 @@ describe('Aria2 plugin package contract', () => {
       files
     });
 
+    expect(manifest.name).toBe('下载工具');
+    expect(manifest.appId).toBe('com.attson.aria2');
     expect(manifest.permissions).toEqual(['host.theme.read', 'host.download.tasks']);
     expect(manifest.nativeService.entry).toBe('native/ataria2-service');
     expect(manifest.nativeService.sha256).toBe('b'.repeat(64));

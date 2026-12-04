@@ -9,12 +9,17 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
     sync::{broadcast, oneshot, Mutex},
 };
 
-use crate::{DownloadEventPayload, DownloadStatus, ServiceError, TaskStore};
+use crate::download_attempt::Diagnostics;
+
+use crate::{
+    accelerated_url, should_retry_with_accelerator, AttemptFailure, DownloadEventPayload,
+    DownloadSettings, DownloadStatus, ServiceError, TaskStore,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +40,22 @@ struct StartParams {
 #[derive(Debug, Deserialize)]
 struct TaskParams {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetSettingsParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSettingsParams {
+    settings: SettingsInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsInput {
+    github_accelerator_url: String,
 }
 
 struct DownloadServiceInner {
@@ -69,6 +90,32 @@ impl DownloadService {
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
         match method {
+            "download.settings.get" => {
+                require_settings_object(&params)?;
+                let _: GetSettingsParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                Ok(json!(self.inner.store.settings()?))
+            }
+            "download.settings.update" => {
+                require_settings_object(&params)?;
+                require_settings_object(&params["settings"])?;
+                let params: UpdateSettingsParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                let settings = self
+                    .inner
+                    .store
+                    .update_settings(&DownloadSettings {
+                        github_accelerator_url: params.settings.github_accelerator_url,
+                    })
+                    .map_err(|error| {
+                        if error.code == "DOWNLOAD_SERVICE_INVALID_ACCELERATOR_URL" {
+                            ServiceError::new("DOWNLOAD_SERVICE_INVALID_PARAMS", error.message)
+                        } else {
+                            error
+                        }
+                    })?;
+                Ok(json!(settings))
+            }
             "download.defaultDirectory" => {
                 let path = dirs::download_dir()
                     .or_else(|| std::env::current_dir().ok())
@@ -91,18 +138,13 @@ impl DownloadService {
             }
             "download.tasks.cancel" => {
                 let params: TaskParams = serde_json::from_value(params).map_err(invalid_params)?;
-                let sender = self
-                    .inner
-                    .tasks
-                    .lock()
-                    .await
-                    .remove(&params.id)
-                    .ok_or_else(|| {
-                        ServiceError::new(
-                            "DOWNLOAD_SERVICE_TASK_NOT_FOUND",
-                            "running download task was not found",
-                        )
-                    })?;
+                let mut tasks = self.inner.tasks.lock().await;
+                let sender = tasks.remove(&params.id).ok_or_else(|| {
+                    ServiceError::new(
+                        "DOWNLOAD_SERVICE_TASK_NOT_FOUND",
+                        "running download task was not found",
+                    )
+                })?;
                 let _ = sender.send(());
                 Ok(json!({ "cancelled": true }))
             }
@@ -170,31 +212,6 @@ impl DownloadService {
             args.push(format!("--out={file_name}"));
         }
         args.push("--".to_string());
-        args.push(url);
-
-        let mut child = Command::new(&self.inner.runtime_path)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                let failed = event(
-                    &id,
-                    DownloadStatus::Failed,
-                    0.0,
-                    None,
-                    None,
-                    Some(format!("aria2c 启动失败：{error}")),
-                    None,
-                );
-                let _ = self.emit(failed);
-                ServiceError::new(
-                    "DOWNLOAD_SERVICE_SPAWN_FAILED",
-                    format!("cannot start aria2 runtime: {error}"),
-                )
-            })?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
         let (cancel_sender, cancel_receiver) = oneshot::channel();
         self.inner
             .tasks
@@ -207,95 +224,164 @@ impl DownloadService {
             0.0,
             None,
             None,
-            Some("aria2 任务已创建".into()),
+            Some("下载任务已创建".into()),
             None,
         ))?;
 
         let service = self.clone();
         let task_id = id.clone();
         tokio::spawn(async move {
-            let stdout_task = stdout.map(|stream| {
-                let service = service.clone();
-                let id = task_id.clone();
-                tokio::spawn(async move { read_stdout(stream, service, id).await })
-            });
-            let stderr_task = stderr.map(|stream| {
-                let service = service.clone();
-                let id = task_id.clone();
-                tokio::spawn(async move { read_stderr(stream, service, id).await })
-            });
-            let (terminal, cancelled) = tokio::select! {
-                status = child.wait() => (match status {
-                    Ok(status) if status.success() => event(
-                        &task_id,
-                        DownloadStatus::Completed,
-                        100.0,
-                        None,
-                        None,
-                        Some("下载完成".into()),
-                        file_name.as_deref().map(|name| Path::new(&download_dir).join(name).to_string_lossy().into_owned()),
-                    ),
-                    Ok(status) => event(
-                        &task_id,
-                        DownloadStatus::Failed,
-                        0.0,
-                        None,
-                        None,
-                        Some(format!("aria2c 退出码：{status}")),
-                        None,
-                    ),
-                    Err(error) => event(
-                        &task_id,
-                        DownloadStatus::Failed,
-                        0.0,
-                        None,
-                        None,
-                        Some(format!("等待 aria2c 结束失败：{error}")),
-                        None,
-                    ),
-                }, false),
-                _ = cancel_receiver => {
-                    match child.kill().await {
-                        Ok(()) => (event(
-                            &task_id,
-                            DownloadStatus::Cancelled,
-                            0.0,
-                            None,
-                            None,
-                            Some("已取消下载任务".into()),
-                            None,
-                        ), true),
-                        Err(error) => (event(
-                            &task_id,
-                            DownloadStatus::Failed,
-                            0.0,
-                            None,
-                            None,
-                            Some(format!("取消 aria2c 失败：{error}")),
-                            None,
-                        ), false),
-                    }
-                }
-            };
-            if cancelled {
-                if let Some(task) = &stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = &stderr_task {
-                    task.abort();
-                }
-            } else {
-                if let Some(task) = stdout_task {
-                    let _ = task.await;
-                }
-                if let Some(task) = stderr_task {
-                    let _ = task.await;
-                }
-            }
-            service.inner.tasks.lock().await.remove(&task_id);
-            let _ = service.emit(terminal);
+            service
+                .run_task(task_id, args, url, download_dir, file_name, cancel_receiver)
+                .await;
         });
         Ok(id)
+    }
+
+    async fn run_task(
+        &self,
+        id: String,
+        args: Vec<String>,
+        url: String,
+        download_dir: String,
+        file_name: Option<String>,
+        mut cancellation: oneshot::Receiver<()>,
+    ) {
+        let mut outcome = self.run_attempt(&id, &args, &url, &mut cancellation).await;
+        if let AttemptOutcome::Failed(failure) = &outcome {
+            if should_retry_with_accelerator(failure) {
+                let accelerated =
+                    self.inner.store.settings().ok().and_then(|settings| {
+                        accelerated_url(&url, &settings.github_accelerator_url)
+                    });
+                if let Some(url) = accelerated {
+                    if cancellation.try_recv().is_ok() {
+                        outcome = AttemptOutcome::Cancelled;
+                    } else {
+                        let _ = self.emit(event(
+                            &id,
+                            DownloadStatus::Running,
+                            0.0,
+                            None,
+                            None,
+                            Some("直连失败，正在尝试 GitHub 加速".into()),
+                            None,
+                        ));
+                        outcome = self.run_attempt(&id, &args, &url, &mut cancellation).await;
+                    }
+                }
+            }
+        }
+        let mut tasks = self.inner.tasks.lock().await;
+        if cancellation.try_recv().is_ok() {
+            outcome = AttemptOutcome::Cancelled;
+        }
+        tasks.remove(&id);
+        let (status, progress, message, local_path) = match outcome {
+            AttemptOutcome::Completed(path) => (
+                DownloadStatus::Completed,
+                100.0,
+                "下载完成".to_string(),
+                path.or_else(|| {
+                    file_name.map(|name| {
+                        Path::new(&download_dir)
+                            .join(name)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                }),
+            ),
+            AttemptOutcome::Failed(failure) => {
+                (DownloadStatus::Failed, 0.0, failure.user_message(), None)
+            }
+            AttemptOutcome::Cancelled => (
+                DownloadStatus::Cancelled,
+                0.0,
+                "已取消下载任务".to_string(),
+                None,
+            ),
+        };
+        let _ = self.emit(event(
+            &id,
+            status,
+            progress,
+            None,
+            None,
+            Some(message),
+            local_path,
+        ));
+    }
+
+    async fn run_attempt(
+        &self,
+        id: &str,
+        args: &[String],
+        url: &str,
+        cancellation: &mut oneshot::Receiver<()>,
+    ) -> AttemptOutcome {
+        // Serialize cancellation acceptance with spawning the next child.
+        let tasks = self.inner.tasks.lock().await;
+        if cancellation.try_recv().is_ok() {
+            return AttemptOutcome::Cancelled;
+        }
+        let child = Command::new(&self.inner.runtime_path)
+            .args(args)
+            .arg(url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        drop(tasks);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                return AttemptOutcome::Failed(AttemptFailure::new(
+                    None,
+                    format!("下载引擎启动失败：{error}"),
+                ));
+            }
+        };
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let result = tokio::select! {
+            biased;
+            _ = &mut *cancellation => None,
+            result = async {
+                tokio::join!(
+                    child.wait(),
+                    read_stdout(stdout, self.clone(), id.to_string()),
+                    read_stderr(stderr),
+                )
+            } => Some(result),
+        };
+        let Some((status, stdout, stderr)) = result else {
+            let _ = child.kill().await;
+            return AttemptOutcome::Cancelled;
+        };
+        let mut diagnostics = match stderr {
+            Ok(stderr) => stderr,
+            _ => {
+                return AttemptOutcome::Failed(AttemptFailure::new(
+                    None,
+                    "读取下载引擎错误输出失败",
+                ))
+            }
+        };
+        let stdout = match stdout {
+            Ok(output) => output,
+            _ => return AttemptOutcome::Failed(AttemptFailure::new(None, "读取下载引擎输出失败")),
+        };
+        diagnostics.merge(stdout.diagnostics);
+        match status {
+            Ok(status) if status.success() => AttemptOutcome::Completed(stdout.local_path),
+            Ok(status) => {
+                AttemptOutcome::Failed(AttemptFailure::from_diagnostics(status.code(), diagnostics))
+            }
+            Err(error) => AttemptOutcome::Failed(AttemptFailure::new(
+                None,
+                format!("等待下载引擎结束失败：{error}"),
+            )),
+        }
     }
 
     fn emit(&self, event: DownloadEventPayload) -> Result<(), ServiceError> {
@@ -305,74 +391,85 @@ impl DownloadService {
     }
 }
 
-async fn read_stdout<R>(stream: R, service: DownloadService, id: String)
+enum AttemptOutcome {
+    Completed(Option<String>),
+    Failed(AttemptFailure),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct AttemptOutput {
+    local_path: Option<String>,
+    diagnostics: Diagnostics,
+}
+
+async fn read_stdout<R>(
+    stream: R,
+    service: DownloadService,
+    id: String,
+) -> Result<AttemptOutput, std::io::Error>
 where
     R: AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
+    let mut output = AttemptOutput::default();
     loop {
         buffer.clear();
-        match reader.read_until(b'\r', &mut buffer).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buffer);
-                let parsed = parse_progress_line(&id, &line).or_else(|| {
-                    parse_complete_line(&line).map(|path| {
-                        event(
-                            &id,
-                            DownloadStatus::Running,
-                            0.0,
-                            None,
-                            None,
-                            None,
-                            Some(path),
-                        )
-                    })
-                });
-                if let Some(event) = parsed {
-                    let _ = service.emit(event);
-                }
-            }
-            Err(error) => {
-                let _ = service.emit(event(
-                    &id,
-                    DownloadStatus::Failed,
-                    0.0,
-                    None,
-                    None,
-                    Some(format!("读取 aria2 输出失败：{error}")),
-                    None,
-                ));
-                break;
-            }
+        let Some(truncated) = read_record(&mut reader, &mut buffer).await? else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&buffer);
+        output.diagnostics.push(&line, truncated);
+        if truncated {
+            continue;
+        }
+        if let Some(event) = parse_progress_line(&id, &line) {
+            let _ = service.emit(event);
+        }
+        if let Some(path) = parse_complete_line(&line) {
+            output.local_path = Some(path);
         }
     }
+    Ok(output)
 }
 
-async fn read_stderr<R>(stream: R, service: DownloadService, id: String)
+async fn read_stderr<R>(stream: R) -> Result<Diagnostics, std::io::Error>
 where
     R: AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    while let Ok(bytes) = reader.read_line(&mut line).await {
-        if bytes == 0 {
-            break;
+    let mut buffer = Vec::new();
+    let mut diagnostics = Diagnostics::default();
+    while let Some(truncated) = read_record(&mut reader, &mut buffer).await? {
+        diagnostics.push(&String::from_utf8_lossy(&buffer), truncated);
+    }
+    Ok(diagnostics)
+}
+
+async fn read_record<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    record: &mut Vec<u8>,
+) -> Result<Option<bool>, std::io::Error> {
+    const RECORD_LIMIT: usize = 8 * 1024;
+    record.clear();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok((!record.is_empty() || truncated).then_some(truncated));
         }
-        let message = line.trim();
-        if !message.is_empty() {
-            let _ = service.emit(event(
-                &id,
-                DownloadStatus::Running,
-                0.0,
-                None,
-                None,
-                Some(message.into()),
-                None,
-            ));
+        let delimiter = available
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'));
+        let consumed = delimiter.map_or(available.len(), |index| index + 1);
+        let retained = consumed.min(RECORD_LIMIT - record.len());
+        record.extend_from_slice(&available[..retained]);
+        truncated |= retained < consumed;
+        reader.consume(consumed);
+        if delimiter.is_some() {
+            return Ok(Some(truncated));
         }
-        line.clear();
     }
 }
 
@@ -453,6 +550,17 @@ fn invalid_params(error: serde_json::Error) -> ServiceError {
     ServiceError::new("DOWNLOAD_SERVICE_INVALID_PARAMS", error.to_string())
 }
 
+fn require_settings_object(value: &Value) -> Result<(), ServiceError> {
+    if value.is_object() {
+        Ok(())
+    } else {
+        Err(ServiceError::new(
+            "DOWNLOAD_SERVICE_INVALID_PARAMS",
+            "settings parameters must be objects",
+        ))
+    }
+}
+
 fn open_folder(path: &Path) -> Result<(), ServiceError> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
@@ -467,4 +575,60 @@ fn open_folder(path: &Path) -> Result<(), ServiceError> {
         )
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdout_diagnostics_stay_bounded_after_many_progress_records() {
+        let root = tempfile::tempdir().unwrap();
+        let service = DownloadService::open(root.path(), root.path().join("unused")).unwrap();
+        let output = "[#1 1MiB/2MiB(50%) CN:4 DL:1MiB ETA:1s]\r".repeat(2_000);
+        let collected = read_stdout(output.as_bytes(), service, "unused".into())
+            .await
+            .unwrap();
+        assert!(collected.diagnostics.len() <= 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_record_cannot_hide_a_veto_and_enable_forwarding() {
+        let output = format!(
+            "{}Permission denied\n{}",
+            "x".repeat(100_000),
+            include_str!("../tests/fixtures/aria2-1.37.0/eof.txt")
+        );
+        let diagnostics = read_stderr(output.as_bytes()).await.unwrap();
+        assert!(diagnostics.len() <= 16 * 1024);
+        assert!(!should_retry_with_accelerator(
+            &AttemptFailure::from_diagnostics(Some(1), diagnostics)
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_signals_and_safe_reasons_survive_text_eviction() {
+        let output = format!(
+            "{}{}",
+            include_str!("../tests/fixtures/aria2-1.37.0/tls.txt"),
+            "progress\n".repeat(20_000)
+        );
+        let diagnostics = read_stderr(output.as_bytes()).await.unwrap();
+        assert!(diagnostics.len() <= 16 * 1024);
+        let failure = AttemptFailure::from_diagnostics(Some(1), diagnostics);
+        assert!(!failure.stderr.contains("SSL/TLS"));
+        assert!(should_retry_with_accelerator(&failure));
+        assert_eq!(
+            failure.user_message(),
+            "下载失败：TLS 连接失败，请检查网络后重试"
+        );
+    }
+
+    #[tokio::test]
+    async fn stderr_diagnostics_and_unterminated_records_stay_bounded() {
+        for output in ["progress\n".repeat(100_000), "x".repeat(2_000_000)] {
+            let collected = read_stderr(output.as_bytes()).await.unwrap();
+            assert!(collected.len() <= 16 * 1024);
+        }
+    }
 }

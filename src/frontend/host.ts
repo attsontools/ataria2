@@ -1,6 +1,10 @@
 export type ThemeName = 'dark' | 'light';
 export type DownloadStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
+export interface DownloadSettings {
+  githubAcceleratorUrl: string;
+}
+
 export interface DownloadEventPayload {
   id: string;
   status: DownloadStatus;
