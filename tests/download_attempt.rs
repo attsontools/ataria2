@@ -118,3 +118,52 @@ fn recognizes_structured_runtime_dns_diagnostics_with_changing_cuids() {
         );
     }
 }
+
+#[test]
+fn pinned_runtime_structured_code_one_network_failures_retry() {
+    for diagnostic in [
+        include_str!("fixtures/aria2-1.37.0/connection.txt"),
+        include_str!("fixtures/aria2-1.37.0/tls.txt"),
+        include_str!("fixtures/aria2-1.37.0/network.txt"),
+        include_str!("fixtures/aria2-1.37.0/eof.txt"),
+    ] {
+        assert!(
+            should_retry_with_accelerator(&AttemptFailure::new(Some(1), diagnostic)),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn code_one_requires_a_known_structured_runtime_network_diagnostic() {
+    for diagnostic in [
+        "Connection refused",
+        "errorCode=1 SSL/TLS handshake failure: reset",
+        "Exception: [DefaultDiskWriter.cc:100] errorCode=1 Failed to open /tmp/SSL/TLS handshake failure.log",
+        "Exception: [SocketCore.cc:1019] errorCode=1 unknown failure",
+        "Exception: [Other.cc:1] errorCode=1 Got EOF from the server.",
+        "Exception: [AbstractCommand.cc:856] errorCode=1 Failed to establish connection, cause: reset\nHTTP 403",
+        "Exception: [HttpConnection.cc:156] errorCode=1 Got EOF from the server.\nPermission denied",
+        "Exception: [HttpConnection.cc:156] errorCode=1 Got EOF from the server.\nException: [DefaultDiskWriter.cc:200] errorCode=16 Failed to open the file /tmp/file, cause: invalid path",
+    ] {
+        assert!(!should_retry_with_accelerator(&AttemptFailure::new(Some(1), diagnostic)), "{diagnostic}");
+    }
+}
+
+#[test]
+fn unknown_or_local_nested_errors_veto_even_a_structured_network_failure() {
+    let network = include_str!("fixtures/aria2-1.37.0/eof.txt");
+    for other in [
+        "Exception: [DefaultDiskWriter.cc:100] errorCode=16 file operation failed\n",
+        "Exception: [DefaultDiskWriter.cc:100] errorCode=1 unknown file failure\n",
+        "Exception: [Unknown.cc:100] errorCode=42 unknown error\n",
+    ] {
+        assert!(
+            !should_retry_with_accelerator(&AttemptFailure::new(
+                Some(1),
+                format!("{other}{network}")
+            )),
+            "{other}"
+        );
+    }
+}

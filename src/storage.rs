@@ -219,7 +219,7 @@ impl TaskStore {
                 r#"
                 INSERT INTO download_tasks (
                     id, url, download_dir, file_name, status, progress, message
-                ) VALUES (?1, ?2, ?3, ?4, 'queued', 0, 'aria2 任务已创建')
+                ) VALUES (?1, ?2, ?3, ?4, 'queued', 0, '下载任务已创建')
                 "#,
                 params![id, url, download_dir, file_name],
             )

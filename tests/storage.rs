@@ -391,3 +391,15 @@ fn create_legacy_database(path: &std::path::Path, status: &str) {
         )
         .unwrap();
 }
+
+#[test]
+fn newly_created_tasks_immediately_have_the_download_tool_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    let id = store
+        .create_task("https://example.com/file.zip", "/tmp/downloads", None)
+        .unwrap();
+    let tasks = store.list_tasks().unwrap();
+    assert_eq!(tasks[0].id, id);
+    assert_eq!(tasks[0].message.as_deref(), Some("下载任务已创建"));
+}

@@ -1,0 +1,3 @@
+12/04 12:00:00 [ERROR] CUID#42 - Download aborted. URI=https://github.com/owner/repo/file.zip
+Exception: [AbstractCommand.cc:351] errorCode=1 URI=https://github.com/owner/repo/file.zip
+  -> [SocketCore.cc:1019] errorCode=1 SSL/TLS handshake failure: connection reset by peer

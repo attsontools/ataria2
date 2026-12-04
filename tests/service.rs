@@ -92,7 +92,20 @@ async fn settings_methods_reject_malformed_payloads_without_changing_saved_setti
 async fn settings_methods_reject_unsafe_accelerator_urls_without_changing_saved_settings() {
     let root = tempfile::tempdir().unwrap();
     let service = DownloadService::open(root.path(), root.path().join("aria2c")).unwrap();
+    service
+        .request(
+            "download.settings.update",
+            json!({"settings": {"githubAcceleratorUrl": "https://saved.example/base/"}}),
+        )
+        .await
+        .unwrap();
     for url in [
+        "https://:443/",
+        "https://[]/",
+        "https://mirror.example:invalid/",
+        "https://[::1/",
+        "https://::1/",
+        "https://[::1]:65536/",
         "http://mirror.example/",
         "https://user:secret@mirror.example/",
         "https://mirror.example/?token=secret",
@@ -115,7 +128,7 @@ async fn settings_methods_reject_unsafe_accelerator_urls_without_changing_saved_
             .request("download.settings.get", json!({}))
             .await
             .unwrap(),
-        json!({"githubAcceleratorUrl": "https://gh-proxy.com/"})
+        json!({"githubAcceleratorUrl": "https://saved.example/base/"})
     );
 }
 
@@ -663,4 +676,126 @@ async fn task_must_be_terminal_before_it_can_be_deleted() {
             .unwrap(),
         json!({ "deleted": true })
     );
+}
+
+#[cfg(unix)]
+fn diagnostic_service(
+    root: &std::path::Path,
+    diagnostic: &str,
+    code: i32,
+    stream: &str,
+) -> DownloadService {
+    let runtime = root.join("aria2c");
+    std::fs::write(root.join("aria2c.diagnostic"), diagnostic).unwrap();
+    std::fs::write(&runtime, format!(r#"#!/bin/sh
+for argument do url=$argument; done
+printf '%s\n' "$url" >> "$0.urls"
+case "$url" in
+  https://mirror.example/*) if [ -f "$0.proxy-diagnostic" ]; then cat "$0.proxy-diagnostic" {stream}; exit 22; fi ;;
+esac
+cat "$0.diagnostic" {stream}
+exit {code}
+"#)).unwrap();
+    let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&runtime, permissions).unwrap();
+    let (store, _) = TaskStore::open(root).unwrap();
+    store
+        .update_settings(&DownloadSettings {
+            github_accelerator_url: "https://mirror.example/".into(),
+        })
+        .unwrap();
+    DownloadService::open(root, runtime).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pinned_runtime_code_one_diagnostics_on_either_stream_retry_exactly_once() {
+    for diagnostic in [
+        include_str!("fixtures/aria2-1.37.0/connection.txt"),
+        include_str!("fixtures/aria2-1.37.0/tls.txt"),
+        include_str!("fixtures/aria2-1.37.0/network.txt"),
+        include_str!("fixtures/aria2-1.37.0/eof.txt"),
+    ] {
+        for stream in ["", ">&2"] {
+            let root = tempfile::tempdir().unwrap();
+            let service = diagnostic_service(root.path(), diagnostic, 1, stream);
+            let mut events = service.subscribe();
+            let url = "https://github.com/owner/repo/file.zip";
+            let id = start_fallback_task(&service, url).await;
+            let collected = collect_task_events(&mut events).await;
+            assert_eq!(collected.last().unwrap().status, DownloadStatus::Failed);
+            assert!(collected.iter().all(|e| e.id == id));
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap(),
+                format!("{url}\nhttps://mirror.example/{url}\n"),
+                "{stream}: {diagnostic}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_failure_reasons_are_actionable_safe_and_persisted() {
+    for (diagnostic, code, proxy, expected, attempts) in [
+        (include_str!("fixtures/aria2-1.37.0/connection.txt"), 1, Some("Exception: [HttpSkipResponseCommand.cc:239] errorCode=22 The response status is not successful. status=503\nURI=https://user:top-secret@mirror.example/private?token=hidden\n"), "下载失败：HTTP 503，请稍后重试", 2),
+        ("Exception: [HttpSkipResponseCommand.cc:239] errorCode=22 The response status is not successful. status=403\nURI=https://user:top-secret@github.com/private?token=hidden\n", 22, None, "下载失败：HTTP 403，请检查资源访问权限或下载地址", 1),
+        ("Exception: [DefaultDiskWriter.cc:172] errNum=13 errorCode=16 Failed to open the file /private/top-secret, cause: Permission denied\n", 16, None, "下载失败：保存目录无写入权限，请选择其他目录", 1),
+        ("Exception: [DefaultDiskWriter.cc:200] errNum=28 errorCode=16 Failed to write into the file /private/top-secret, cause: No space left on device\n", 16, None, "下载失败：磁盘空间不足，请清理空间后重试", 1),
+        ("Exception: [DefaultDiskWriter.cc:172] errorCode=16 Failed to open the file /private/top-secret, cause: Invalid argument\n", 16, None, "下载失败：无法读写下载文件，请检查保存目录", 1),
+        (include_str!("fixtures/aria2-1.37.0/tls.txt"), 1, None, "下载失败：TLS 连接失败，请检查网络后重试", 2),
+        ("Exception: [AbstractCommand.cc:789] errorCode=19 CUID#1 - Name resolution for github.com failed:Domain name not found\n", 19, None, "下载失败：域名解析失败，请检查网络或 DNS 设置", 2),
+        ("Connection timed out\n", 7, None, "下载失败：连接超时，请检查网络后重试", 2),
+        (include_str!("fixtures/aria2-1.37.0/eof.txt"), 1, None, "下载失败：网络连接中断，请重试", 2),
+        ("Exception: [Internal.cc:123] errorCode=1 unknown runtime details /private/top-secret\n", 1, None, "下载失败，请检查下载地址、网络和保存目录后重试", 1),
+    ] {
+        for stream in ["", ">&2"] {
+            let root = tempfile::tempdir().unwrap();
+            let service = diagnostic_service(root.path(), diagnostic, code, stream);
+            if let Some(proxy) = proxy {
+                std::fs::write(root.path().join("aria2c.proxy-diagnostic"), proxy).unwrap();
+            }
+            let mut events = service.subscribe();
+            start_fallback_task(&service, "https://github.com/owner/repo/file.zip").await;
+            let collected = collect_task_events(&mut events).await;
+            assert_eq!(collected.last().unwrap().message.as_deref(), Some(expected), "{diagnostic}");
+            assert_eq!(collected.last().unwrap().status, DownloadStatus::Failed);
+            for event in &collected {
+                let message = event.message.as_deref().unwrap_or_default();
+                for secret in ["top-secret", "hidden", "Exception:", ".cc:", "errorCode=", "URI=", "runtime details"] {
+                    assert!(!message.contains(secret), "{message}");
+                }
+            }
+            let urls = std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap();
+            assert_eq!(urls.lines().count(), attempts);
+            let listed = service.request("download.tasks.list", json!({})).await.unwrap();
+            assert_eq!(listed["tasks"][0]["message"], expected);
+            drop(service);
+            let reopened = DownloadService::open(root.path(), root.path().join("aria2c")).unwrap();
+            let listed = reopened.request("download.tasks.list", json!({})).await.unwrap();
+            assert_eq!(listed["tasks"][0]["message"], expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_http_and_local_vetoes_survive_large_output_on_either_stream() {
+    for (veto, expected) in [
+        ("HTTP 403: forbidden\n", "下载失败：HTTP 403，请检查资源访问权限或下载地址"),
+        ("Exception: [DefaultDiskWriter.cc:172] errorCode=16 Failed to open the file /tmp/report, cause: Permission denied\n", "下载失败：保存目录无写入权限，请选择其他目录"),
+    ] {
+        for stream in ["", ">&2"] {
+            let root = tempfile::tempdir().unwrap();
+            let diagnostic = format!("{veto}{}{}", "progress without a percentage\n".repeat(20_000), include_str!("fixtures/aria2-1.37.0/eof.txt"));
+            let service = diagnostic_service(root.path(), &diagnostic, 1, stream);
+            let mut events = service.subscribe();
+            let url = "https://github.com/owner/repo/file.zip";
+            start_fallback_task(&service, url).await;
+            let collected = collect_task_events(&mut events).await;
+            assert_eq!(collected.last().unwrap().message.as_deref(), Some(expected));
+            assert_eq!(std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap(), format!("{url}\n"));
+        }
+    }
 }

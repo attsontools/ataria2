@@ -102,3 +102,43 @@ fn skips_disabled_or_invalid_accelerators() {
         Some("https://mirror.example/base/https://github.com/owner/repo/file.zip")
     );
 }
+
+#[test]
+fn accelerator_authorities_require_valid_hosts_ports_and_ipv6_brackets() {
+    for value in [
+        "https://:443/",
+        "https://[]/",
+        "https://mirror.example:invalid/",
+        "https://mirror.example:/",
+        "https://mirror.example:0/",
+        "https://mirror.example:65536/",
+        "https://mirror.example:-1/",
+        "https://mirror.example:+443/",
+        "https://[::1/",
+        "https://::1/",
+        "https://[::1]garbage/",
+        "https://[::1]:bad/",
+        "https://[not-ip]/",
+        "https://a..example/",
+        "https://mirror.example../",
+        "https://-mirror.example/",
+        "https://mirror_.example/",
+        "https://mirror.example]/",
+        "https://256.256.256.256/",
+        "https://%65xample.com/",
+    ] {
+        assert!(normalize_accelerator_url(value).is_err(), "{value}");
+    }
+    for value in [
+        "https://mirror.example:443/base",
+        "https://127.0.0.1:8443/base",
+        "https://[::1]/base",
+        "https://[2001:db8::1]:65535/base",
+        "https://localhost/base",
+    ] {
+        assert_eq!(
+            normalize_accelerator_url(value).unwrap(),
+            format!("{value}/")
+        );
+    }
+}

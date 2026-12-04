@@ -1,0 +1,2 @@
+12/04 12:00:00 [ERROR] CUID#42 - Download aborted. URI=https://github.com/owner/repo/file.zip
+Exception: [HttpConnection.cc:156] errorCode=1 Got EOF from the server.
