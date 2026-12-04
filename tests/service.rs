@@ -26,6 +26,9 @@ case "$url" in
   *http404*) printf 'HTTP 404: resource was not found\n' >&2; exit 3 ;;
   *unknown*) printf 'unknown child failure\n' >&2; exit 7 ;;
   *direct-success*) printf '[NOTICE] Download complete: /tmp/downloads/direct.zip\r'; exit 0 ;;
+  *stdout-network*) printf '12/04 12:00:00 [ERROR] CUID#1 - Download aborted.\nException: errorCode=7 Connection timed out\n'; exit 7 ;;
+  *stdout-dns*) printf '12/04 12:00:00 [ERROR] CUID#1 - Download aborted.\nException: errorCode=19 Name resolution for github.com failed: Domain name not found\n'; exit 19 ;;
+  *stdout-httpfail*) printf 'HTTP 503\n'; printf 'Connection timed out\n' >&2; exit 7 ;;
   *) printf 'Connection timed out\n' >&2; exit 7 ;;
 esac
 "#,
@@ -142,6 +145,31 @@ async fn github_network_failure_retries_in_the_same_task_with_the_same_arguments
 
 #[cfg(unix)]
 #[tokio::test]
+async fn runtime_network_diagnostics_on_stdout_trigger_one_fallback() {
+    for url in [
+        "https://github.com/owner/repo/stdout-network.zip",
+        "https://github.com/owner/repo/stdout-dns.zip",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let service = fallback_service(root.path(), "https://mirror.example/");
+        let mut events = service.subscribe();
+        let id = start_fallback_task(&service, url).await;
+        let collected = collect_task_events(&mut events).await;
+        assert_eq!(
+            collected.last().unwrap().status,
+            DownloadStatus::Completed,
+            "{url}"
+        );
+        assert!(collected.iter().all(|event| event.id == id));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap(),
+            format!("{url}\nhttps://mirror.example/{url}\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn ineligible_or_non_network_failures_never_forward_to_the_accelerator() {
     for (url, accelerator) in [
         ("https://example.com/file.zip", "https://mirror.example/"),
@@ -160,6 +188,10 @@ async fn ineligible_or_non_network_failures_never_forward_to_the_accelerator() {
         ),
         (
             "https://github.com/owner/repo/unknown.zip",
+            "https://mirror.example/",
+        ),
+        (
+            "https://github.com/owner/repo/stdout-httpfail.zip",
             "https://mirror.example/",
         ),
     ] {

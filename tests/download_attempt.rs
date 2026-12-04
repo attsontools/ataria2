@@ -12,6 +12,10 @@ fn retries_only_network_failures() {
         (6, "Connection refused"),
         (6, "Connection reset by peer"),
         (6, "Failed to establish connection"),
+        (
+            6,
+            "Exception: errorCode=6 Failed to establish connection, cause: Connection refused",
+        ),
     ] {
         assert!(
             should_retry_with_accelerator(&AttemptFailure::new(Some(code), stderr)),
@@ -39,5 +43,55 @@ fn retries_only_network_failures() {
             !should_retry_with_accelerator(&AttemptFailure::new(code, stderr)),
             "{code:?}: {stderr}"
         );
+    }
+}
+
+#[test]
+fn http_failures_never_forward_even_with_a_network_diagnostic() {
+    for diagnostic in [
+        "HTTP 503\nConnection timed out",
+        "HTTP 401\nConnection timed out",
+        "HTTP/1.1 500 Internal Server Error\nConnection timed out",
+        "HTTP/2 429 Too Many Requests\nConnection timed out",
+        "errorCode=22 The response status is not successful. status=502\nConnection timed out",
+        "HTTP response status code 504\nConnection timed out",
+    ] {
+        assert!(
+            !should_retry_with_accelerator(&AttemptFailure::new(Some(7), diagnostic)),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn a_timeout_filename_is_not_a_network_diagnostic() {
+    assert!(!should_retry_with_accelerator(&AttemptFailure::new(
+        Some(7),
+        "unknown failure: https://github.com/o/r/timeout.zip",
+    )));
+}
+
+#[test]
+fn network_words_in_unknown_file_errors_are_not_diagnostics() {
+    for diagnostic in [
+        "unknown failure: /tmp/Connection timed out.zip",
+        "unknown failure: /tmp/Name resolution for github.com failed: report.txt",
+        "unknown failure: /tmp/SSL/TLS handshake failure.log",
+        "Exception: errorCode=1 Connection timed out",
+    ] {
+        assert!(
+            !should_retry_with_accelerator(&AttemptFailure::new(Some(7), diagnostic)),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn recognizes_the_runtime_dns_diagnostic_family() {
+    for diagnostic in [
+        "Name resolution for github.com failed: Domain name not found",
+        "12/04 12:00:00 [ERROR] Name resolution for raw.githubusercontent.com failed: Could not contact DNS servers",
+    ] {
+        assert!(should_retry_with_accelerator(&AttemptFailure::new(Some(19), diagnostic)), "{diagnostic}");
     }
 }

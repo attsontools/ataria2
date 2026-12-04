@@ -320,7 +320,7 @@ impl DownloadService {
             let _ = child.kill().await;
             return AttemptOutcome::Cancelled;
         };
-        let stderr = match stderr {
+        let mut diagnostics = match stderr {
             Ok(stderr) => stderr,
             _ => {
                 return AttemptOutcome::Failed(AttemptFailure::new(
@@ -329,13 +329,15 @@ impl DownloadService {
                 ))
             }
         };
-        let local_path = match stdout {
-            Ok(path) => path,
+        let stdout = match stdout {
+            Ok(output) => output,
             _ => return AttemptOutcome::Failed(AttemptFailure::new(None, "读取下载引擎输出失败")),
         };
+        diagnostics.push('\n');
+        diagnostics.push_str(&stdout.diagnostics);
         match status {
-            Ok(status) if status.success() => AttemptOutcome::Completed(local_path),
-            Ok(status) => AttemptOutcome::Failed(AttemptFailure::new(status.code(), stderr)),
+            Ok(status) if status.success() => AttemptOutcome::Completed(stdout.local_path),
+            Ok(status) => AttemptOutcome::Failed(AttemptFailure::new(status.code(), diagnostics)),
             Err(error) => AttemptOutcome::Failed(AttemptFailure::new(
                 None,
                 format!("等待下载引擎结束失败：{error}"),
@@ -356,31 +358,38 @@ enum AttemptOutcome {
     Cancelled,
 }
 
+#[derive(Default)]
+struct AttemptOutput {
+    local_path: Option<String>,
+    diagnostics: String,
+}
+
 async fn read_stdout<R>(
     stream: R,
     service: DownloadService,
     id: String,
-) -> Result<Option<String>, std::io::Error>
+) -> Result<AttemptOutput, std::io::Error>
 where
     R: AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
-    let mut local_path = None;
+    let mut output = AttemptOutput::default();
     loop {
         buffer.clear();
         if reader.read_until(b'\r', &mut buffer).await? == 0 {
             break;
         }
         let line = String::from_utf8_lossy(&buffer);
+        output.diagnostics.push_str(&line);
         if let Some(event) = parse_progress_line(&id, &line) {
             let _ = service.emit(event);
         }
         if let Some(path) = parse_complete_line(&line) {
-            local_path = Some(path);
+            output.local_path = Some(path);
         }
     }
-    Ok(local_path)
+    Ok(output)
 }
 
 async fn read_stderr<R>(
