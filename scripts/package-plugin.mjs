@@ -49,7 +49,7 @@ export function createPluginManifest({ version, target, publisherKeyId, files })
   return parseManifest({
     schemaVersion: 1,
     appId: 'com.attson.aria2',
-    name: 'Aria2 下载',
+    name: '下载工具',
     version,
     publisher: { id: 'com.attson', name: 'Attson', keyId: publisherKeyId },
     target: { os: target.targetOs, arch: target.targetArch },

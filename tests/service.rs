@@ -6,6 +6,119 @@ use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+#[tokio::test]
+async fn reads_and_updates_github_acceleration_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = root.path().join("aria2c");
+    let service = DownloadService::open(root.path(), runtime.clone()).unwrap();
+    let initial = service
+        .request("download.settings.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        initial,
+        json!({"githubAcceleratorUrl": "https://gh-proxy.com/"})
+    );
+
+    let updated = service
+        .request(
+            "download.settings.update",
+            json!({"settings": {"githubAcceleratorUrl": "https://mirror.example/base"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated,
+        json!({"githubAcceleratorUrl": "https://mirror.example/base/"})
+    );
+    let reopened = DownloadService::open(root.path(), runtime).unwrap();
+    assert_eq!(
+        reopened
+            .request("download.settings.get", json!({}))
+            .await
+            .unwrap(),
+        updated
+    );
+
+    let disabled = service
+        .request(
+            "download.settings.update",
+            json!({"settings": {"githubAcceleratorUrl": ""}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled, json!({"githubAcceleratorUrl": ""}));
+}
+
+#[tokio::test]
+async fn settings_methods_reject_malformed_payloads_without_changing_saved_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let service = DownloadService::open(root.path(), root.path().join("aria2c")).unwrap();
+    for payload in [json!(null), json!([]), json!({"unexpected": true})] {
+        let error = service
+            .request("download.settings.get", payload)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "DOWNLOAD_SERVICE_INVALID_PARAMS");
+    }
+    for payload in [
+        json!(null),
+        json!([]),
+        json!([[""]]),
+        json!({}),
+        json!({"settings": null}),
+        json!({"settings": ["https://mirror.example/"]}),
+        json!({"settings": {}}),
+        json!({"settings": {"githubAcceleratorUrl": 42}}),
+        json!({"settings": {"githubAcceleratorUrl": ""}, "unexpected": true}),
+        json!({"settings": {"githubAcceleratorUrl": "", "unexpected": true}}),
+    ] {
+        let error = service
+            .request("download.settings.update", payload)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "DOWNLOAD_SERVICE_INVALID_PARAMS");
+    }
+    assert_eq!(
+        service
+            .request("download.settings.get", json!({}))
+            .await
+            .unwrap(),
+        json!({"githubAcceleratorUrl": "https://gh-proxy.com/"})
+    );
+}
+
+#[tokio::test]
+async fn settings_methods_reject_unsafe_accelerator_urls_without_changing_saved_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let service = DownloadService::open(root.path(), root.path().join("aria2c")).unwrap();
+    for url in [
+        "http://mirror.example/",
+        "https://user:secret@mirror.example/",
+        "https://mirror.example/?token=secret",
+        "https://mirror.example/#fragment",
+        "not-a-url",
+    ] {
+        let error = service
+            .request(
+                "download.settings.update",
+                json!({
+                    "settings": {"githubAcceleratorUrl": url}
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "DOWNLOAD_SERVICE_INVALID_PARAMS", "{url}");
+    }
+    assert_eq!(
+        service
+            .request("download.settings.get", json!({}))
+            .await
+            .unwrap(),
+        json!({"githubAcceleratorUrl": "https://gh-proxy.com/"})
+    );
+}
+
 #[cfg(unix)]
 fn fallback_service(root: &std::path::Path, accelerator: &str) -> DownloadService {
     let runtime = root.join("aria2c");

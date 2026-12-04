@@ -16,7 +16,7 @@ use tokio::{
 
 use crate::{
     accelerated_url, should_retry_with_accelerator, AttemptFailure, DownloadEventPayload,
-    DownloadStatus, ServiceError, TaskStore,
+    DownloadSettings, DownloadStatus, ServiceError, TaskStore,
 };
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +38,22 @@ struct StartParams {
 #[derive(Debug, Deserialize)]
 struct TaskParams {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetSettingsParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSettingsParams {
+    settings: SettingsInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsInput {
+    github_accelerator_url: String,
 }
 
 struct DownloadServiceInner {
@@ -72,6 +88,32 @@ impl DownloadService {
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
         match method {
+            "download.settings.get" => {
+                require_settings_object(&params)?;
+                let _: GetSettingsParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                Ok(json!(self.inner.store.settings()?))
+            }
+            "download.settings.update" => {
+                require_settings_object(&params)?;
+                require_settings_object(&params["settings"])?;
+                let params: UpdateSettingsParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                let settings = self
+                    .inner
+                    .store
+                    .update_settings(&DownloadSettings {
+                        github_accelerator_url: params.settings.github_accelerator_url,
+                    })
+                    .map_err(|error| {
+                        if error.code == "DOWNLOAD_SERVICE_INVALID_ACCELERATOR_URL" {
+                            ServiceError::new("DOWNLOAD_SERVICE_INVALID_PARAMS", error.message)
+                        } else {
+                            error
+                        }
+                    })?;
+                Ok(json!(settings))
+            }
             "download.defaultDirectory" => {
                 let path = dirs::download_dir()
                     .or_else(|| std::env::current_dir().ok())
@@ -504,6 +546,17 @@ fn sanitize_min_split_size(value: Option<&str>) -> String {
 
 fn invalid_params(error: serde_json::Error) -> ServiceError {
     ServiceError::new("DOWNLOAD_SERVICE_INVALID_PARAMS", error.to_string())
+}
+
+fn require_settings_object(value: &Value) -> Result<(), ServiceError> {
+    if value.is_object() {
+        Ok(())
+    } else {
+        Err(ServiceError::new(
+            "DOWNLOAD_SERVICE_INVALID_PARAMS",
+            "settings parameters must be objects",
+        ))
+    }
 }
 
 fn open_folder(path: &Path) -> Result<(), ServiceError> {
