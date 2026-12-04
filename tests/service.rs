@@ -1,8 +1,307 @@
 use ataria2_service::DownloadService;
+#[cfg(unix)]
+use ataria2_service::{DownloadEventPayload, DownloadSettings, DownloadStatus, TaskStore};
 use serde_json::json;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+#[cfg(unix)]
+fn fallback_service(root: &std::path::Path, accelerator: &str) -> DownloadService {
+    let runtime = root.join("aria2c");
+    std::fs::write(
+        &runtime,
+        r#"#!/bin/sh
+for argument do
+  printf '%s\n' "$argument" >> "$0.args"
+  url=$argument
+done
+printf '%s\n' END >> "$0.args"
+printf '%s\n' "$url" >> "$0.urls"
+case "$url" in
+  https://mirror.example/*proxy-fails*) printf 'Connection timed out\n' >&2; exit 7 ;;
+  https://mirror.example/*cancel-proxy*) exec sleep 30 ;;
+  https://mirror.example/*) printf '[NOTICE] Download complete: /tmp/downloads/actual.zip\r'; exit 0 ;;
+  *cancel-direct*) printf 'Connection timed out\n' >&2; exec sleep 30 ;;
+  *http404*) printf 'HTTP 404: resource was not found\n' >&2; exit 3 ;;
+  *unknown*) printf 'unknown child failure\n' >&2; exit 7 ;;
+  *direct-success*) printf '[NOTICE] Download complete: /tmp/downloads/direct.zip\r'; exit 0 ;;
+  *) printf 'Connection timed out\n' >&2; exit 7 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&runtime, permissions).unwrap();
+    let (store, _) = TaskStore::open(root).unwrap();
+    store
+        .update_settings(&DownloadSettings {
+            github_accelerator_url: accelerator.into(),
+        })
+        .unwrap();
+    DownloadService::open(root, runtime).unwrap()
+}
+
+#[cfg(unix)]
+async fn collect_task_events(
+    events: &mut tokio::sync::broadcast::Receiver<DownloadEventPayload>,
+) -> Vec<DownloadEventPayload> {
+    let mut collected = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut collected = Vec::new();
+        loop {
+            let event = events.recv().await.unwrap();
+            let terminal = matches!(
+                event.status,
+                DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled
+            );
+            collected.push(event);
+            if terminal {
+                break collected;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(50), events.recv()).await
+    {
+        collected.push(event);
+    }
+    assert_eq!(
+        collected
+            .iter()
+            .filter(|event| matches!(
+                event.status,
+                DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled
+            ))
+            .count(),
+        1
+    );
+    collected
+}
+
+#[cfg(unix)]
+async fn start_fallback_task(service: &DownloadService, url: &str) -> String {
+    service
+        .request(
+            "download.tasks.start",
+            json!({ "request": {
+                "url": url, "downloadDir": "/tmp/downloads", "fileName": "chosen.zip",
+                "connections": 4, "split": 8, "minSplitSize": "4M"
+            } }),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn github_network_failure_retries_in_the_same_task_with_the_same_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fallback_service(root.path(), "https://mirror.example/");
+    let mut events = service.subscribe();
+    let original = "https://github.com/owner/repo/releases/download/v1/file.zip";
+    let id = start_fallback_task(&service, original).await;
+    let collected = collect_task_events(&mut events).await;
+    assert_eq!(collected.last().unwrap().status, DownloadStatus::Completed);
+    assert!(collected.iter().all(|event| event.id == id));
+    assert!(collected
+        .iter()
+        .any(|event| event.status == DownloadStatus::Running
+            && event.message.as_deref() == Some("直连失败，正在尝试 GitHub 加速")));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap(),
+        "https://github.com/owner/repo/releases/download/v1/file.zip\nhttps://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip\n"
+    );
+    let args = std::fs::read_to_string(root.path().join("aria2c.args")).unwrap();
+    let attempts: Vec<_> = args.split("END\n").filter(|s| !s.is_empty()).collect();
+    assert_eq!(attempts.len(), 2);
+    let first: Vec<_> = attempts[0].lines().collect();
+    let second: Vec<_> = attempts[1].lines().collect();
+    assert_eq!(&first[..first.len() - 1], &second[..second.len() - 1]);
+    for required in [
+        "--continue=true",
+        "--dir=/tmp/downloads",
+        "--out=chosen.zip",
+        "--split=8",
+    ] {
+        assert!(first.contains(&required));
+    }
+    let tasks = service
+        .request("download.tasks.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks["tasks"][0]["url"], original);
+    assert_eq!(tasks["tasks"][0]["status"], "completed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ineligible_or_non_network_failures_never_forward_to_the_accelerator() {
+    for (url, accelerator) in [
+        ("https://example.com/file.zip", "https://mirror.example/"),
+        (
+            "https://github.com/owner/repo/file.zip?token=secret",
+            "https://mirror.example/",
+        ),
+        (
+            "https://user:secret@github.com/owner/repo/file.zip",
+            "https://mirror.example/",
+        ),
+        ("https://github.com/owner/repo/file.zip", ""),
+        (
+            "https://github.com/owner/repo/http404.zip",
+            "https://mirror.example/",
+        ),
+        (
+            "https://github.com/owner/repo/unknown.zip",
+            "https://mirror.example/",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let service = fallback_service(root.path(), accelerator);
+        let mut events = service.subscribe();
+        start_fallback_task(&service, url).await;
+        let collected = collect_task_events(&mut events).await;
+        assert_eq!(
+            collected.last().unwrap().status,
+            DownloadStatus::Failed,
+            "{url}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap(),
+            format!("{url}\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_accelerator_attempt_is_terminal_without_further_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fallback_service(root.path(), "https://mirror.example/");
+    let mut events = service.subscribe();
+    start_fallback_task(&service, "https://github.com/owner/repo/proxy-fails.zip").await;
+    let collected = collect_task_events(&mut events).await;
+    assert_eq!(collected.last().unwrap().status, DownloadStatus::Failed);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("aria2c.urls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_direct_download_never_starts_the_accelerator() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fallback_service(root.path(), "https://mirror.example/");
+    let mut events = service.subscribe();
+    let id = start_fallback_task(&service, "https://github.com/owner/repo/cancel-direct.zip").await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !root.path().join("aria2c.urls").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    service
+        .request("download.tasks.cancel", json!({"id": id}))
+        .await
+        .unwrap();
+    let collected = collect_task_events(&mut events).await;
+    assert_eq!(collected.last().unwrap().status, DownloadStatus::Cancelled);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("aria2c.urls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn successful_direct_download_never_starts_the_accelerator() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fallback_service(root.path(), "https://mirror.example/");
+    let mut events = service.subscribe();
+    start_fallback_task(&service, "https://github.com/owner/repo/direct-success.zip").await;
+    let collected = collect_task_events(&mut events).await;
+    let terminal = collected.last().unwrap();
+    assert_eq!(terminal.status, DownloadStatus::Completed);
+    assert_eq!(
+        terminal.local_path.as_deref(),
+        Some("/tmp/downloads/direct.zip")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("aria2c.urls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn accelerator_attempt_can_be_cancelled_without_another_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fallback_service(root.path(), "https://mirror.example/");
+    let mut events = service.subscribe();
+    let id = start_fallback_task(&service, "https://github.com/owner/repo/cancel-proxy.zip").await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let urls = std::fs::read_to_string(root.path().join("aria2c.urls")).unwrap_or_default();
+            if urls.lines().count() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    service
+        .request("download.tasks.cancel", json!({ "id": id }))
+        .await
+        .unwrap();
+    let collected = collect_task_events(&mut events).await;
+    assert_eq!(collected.last().unwrap().status, DownloadStatus::Cancelled);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("aria2c.urls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_runtime_emits_one_failed_event_without_attempting_a_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let service = DownloadService::open(root.path(), root.path().join("missing-engine")).unwrap();
+    let mut events = service.subscribe();
+    start_fallback_task(&service, "https://github.com/owner/repo/file.zip").await;
+    let collected = collect_task_events(&mut events).await;
+    let terminal = collected.last().unwrap();
+    assert_eq!(terminal.status, DownloadStatus::Failed);
+    assert!(terminal
+        .message
+        .as_deref()
+        .unwrap()
+        .starts_with("下载引擎启动失败"));
+    assert!(!collected
+        .iter()
+        .any(|event| event.message.as_deref() == Some("直连失败，正在尝试 GitHub 加速")));
+}
 
 #[tokio::test]
 async fn task_list_is_exposed_through_the_public_service_method() {
