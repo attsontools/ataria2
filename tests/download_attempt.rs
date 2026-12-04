@@ -95,3 +95,26 @@ fn recognizes_the_runtime_dns_diagnostic_family() {
         assert!(should_retry_with_accelerator(&AttemptFailure::new(Some(19), diagnostic)), "{diagnostic}");
     }
 }
+
+#[test]
+fn recognizes_structured_runtime_dns_diagnostics_with_changing_cuids() {
+    for diagnostic in [
+        "Exception: [AbstractCommand.cc:789] errorCode=19 CUID#1 - Name resolution for github.com failed:Domain name not found",
+        "Exception: [AbstractCommand.cc:789] errorCode=19 CUID#42683 - Name resolution for raw.githubusercontent.com failed:Could not contact DNS servers",
+    ] {
+        assert!(
+            should_retry_with_accelerator(&AttemptFailure::new(Some(19), diagnostic)),
+            "{diagnostic}"
+        );
+    }
+    for diagnostic in [
+        "unknown failure: CUID#1 - Name resolution for github.com failed:Domain name not found",
+        "Exception: [AbstractCommand.cc:789] errorCode=19 CUID#abc - Name resolution for github.com failed:Domain name not found",
+        "Exception: [AbstractCommand.cc:789] errorCode=1 CUID#1 - Name resolution for github.com failed:Domain name not found",
+    ] {
+        assert!(
+            !should_retry_with_accelerator(&AttemptFailure::new(Some(19), diagnostic)),
+            "{diagnostic}"
+        );
+    }
+}

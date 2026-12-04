@@ -27,7 +27,7 @@ case "$url" in
   *unknown*) printf 'unknown child failure\n' >&2; exit 7 ;;
   *direct-success*) printf '[NOTICE] Download complete: /tmp/downloads/direct.zip\r'; exit 0 ;;
   *stdout-network*) printf '12/04 12:00:00 [ERROR] CUID#1 - Download aborted.\nException: errorCode=7 Connection timed out\n'; exit 7 ;;
-  *stdout-dns*) printf '12/04 12:00:00 [ERROR] CUID#1 - Download aborted.\nException: errorCode=19 Name resolution for github.com failed: Domain name not found\n'; exit 19 ;;
+  *stdout-dns*) printf '12/04 12:00:00 [ERROR] CUID#1 - Download aborted.\nException: [AbstractCommand.cc:789] errorCode=19 CUID#1 - Name resolution for github.com failed:Domain name not found\n'; exit 19 ;;
   *stdout-httpfail*) printf 'HTTP 503\n'; printf 'Connection timed out\n' >&2; exit 7 ;;
   *) printf 'Connection timed out\n' >&2; exit 7 ;;
 esac

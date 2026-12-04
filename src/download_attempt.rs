@@ -53,7 +53,7 @@ pub fn should_retry_with_accelerator(failure: &AttemptFailure) -> bool {
     RUNTIME_NETWORK_FAILURE
         .get_or_init(|| {
             Regex::new(concat!(
-                r"(?m)(?:^[ \t]*|\berrorcode=(?:2|6|7|19)[ \t]+|\[error\][ \t]+)",
+                r"(?m)(?:^[ \t]*|\berrorcode=(?:2|6|7|19)[ \t]+(?:cuid#[0-9]+[ \t]+-[ \t]+)?|\[error\][ \t]+)",
                 r"(?:(?:could not resolve host|name resolution failed|ssl/tls handshake fail(?:ure|ed)",
                 r"|connection timed out|network connection was interrupted|connection refused",
                 r"|connection reset by peer|failed to establish connection)(?:$|[ \t:,]|\.(?:[ \t]|$))",
