@@ -1,8 +1,113 @@
 use std::fs;
 
-use ataria2_service::{MigrationOutcome, TaskStore};
+use ataria2_service::{DownloadSettings, MigrationOutcome, TaskStore};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::HashSet;
+
+#[test]
+fn new_database_uses_the_default_github_accelerator() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    assert_eq!(
+        store.settings().unwrap().github_accelerator_url,
+        "https://gh-proxy.com/"
+    );
+}
+
+#[test]
+fn settings_survive_reopening_the_service_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    store
+        .update_settings(&DownloadSettings {
+            github_accelerator_url: "https://mirror.example/base/".into(),
+        })
+        .unwrap();
+    drop(store);
+    let (reopened, _) = TaskStore::open(directory.path()).unwrap();
+    assert_eq!(
+        reopened.settings().unwrap().github_accelerator_url,
+        "https://mirror.example/base/"
+    );
+}
+
+#[test]
+fn settings_updates_return_and_persist_normalized_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    let updated = store
+        .update_settings(&DownloadSettings {
+            github_accelerator_url: " https://mirror.example/base/// ".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        updated.github_accelerator_url,
+        "https://mirror.example/base/"
+    );
+    assert_eq!(store.settings().unwrap(), updated);
+}
+
+#[test]
+fn empty_settings_disable_acceleration_after_reopening() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    let updated = store
+        .update_settings(&DownloadSettings {
+            github_accelerator_url: String::new(),
+        })
+        .unwrap();
+    assert_eq!(updated.github_accelerator_url, "");
+    drop(store);
+    let (reopened, _) = TaskStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.settings().unwrap().github_accelerator_url, "");
+}
+
+#[test]
+fn invalid_settings_updates_preserve_the_stored_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = TaskStore::open(directory.path()).unwrap();
+    let settings = DownloadSettings {
+        github_accelerator_url: "https://mirror.example/base/".into(),
+    };
+    store.update_settings(&settings).unwrap();
+    for invalid in [
+        "http://mirror.example/",
+        "https://user@mirror.example/",
+        "https://mirror.example/?token=secret",
+        "https://mirror.example/#fragment",
+    ] {
+        assert!(store
+            .update_settings(&DownloadSettings {
+                github_accelerator_url: invalid.into(),
+            })
+            .is_err());
+        assert_eq!(store.settings().unwrap(), settings);
+    }
+}
+
+#[test]
+fn existing_service_database_adds_settings_idempotently_and_preserves_tasks() {
+    let directory = tempfile::tempdir().unwrap();
+    create_legacy_database(&directory.path().join("aria2-tasks.sqlite3"), "completed");
+    let (store, outcome) = TaskStore::open(directory.path()).unwrap();
+    assert_eq!(outcome, MigrationOutcome::Existing);
+    assert_eq!(
+        store.settings().unwrap().github_accelerator_url,
+        "https://gh-proxy.com/"
+    );
+    let tasks = store.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, "dl-1");
+    assert_eq!(tasks[0].url, "https://example.com/a");
+    let settings = DownloadSettings {
+        github_accelerator_url: "https://mirror.example/base/".into(),
+    };
+    store.update_settings(&settings).unwrap();
+    drop(store);
+    let (reopened, _) = TaskStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.settings().unwrap(), settings);
+    assert_eq!(reopened.list_tasks().unwrap(), tasks);
+}
 
 #[test]
 fn legacy_history_is_migrated_into_the_service_owned_database() {

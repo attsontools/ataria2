@@ -8,12 +8,18 @@ use rusqlite::{params, Connection, DatabaseName, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ServiceError;
+use crate::{normalize_accelerator_url, ServiceError, DEFAULT_GITHUB_ACCELERATOR_URL};
 
 const DATABASE_NAME: &str = "aria2-tasks.sqlite3";
 const MIGRATING_NAME: &str = "aria2-tasks.sqlite3.migrating";
 const TAKEOVER_NAME: &str = "takeover.json";
 const CAPABILITY_NAME: &str = "takeover-capability-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadSettings {
+    pub github_accelerator_url: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +112,42 @@ impl TaskStore {
         let store = Self { db_path };
         store.mark_interrupted_tasks()?;
         Ok((store, outcome))
+    }
+
+    pub fn settings(&self) -> Result<DownloadSettings, ServiceError> {
+        let connection = Connection::open(&self.db_path).map_err(storage_error)?;
+        connection
+            .query_row(
+                "SELECT github_accelerator_url FROM download_settings WHERE singleton = 1",
+                [],
+                |row| {
+                    Ok(DownloadSettings {
+                        github_accelerator_url: row.get(0)?,
+                    })
+                },
+            )
+            .map_err(storage_error)
+    }
+
+    pub fn update_settings(
+        &self,
+        settings: &DownloadSettings,
+    ) -> Result<DownloadSettings, ServiceError> {
+        let settings = DownloadSettings {
+            github_accelerator_url: normalize_accelerator_url(&settings.github_accelerator_url)?,
+        };
+        let mut connection = Connection::open(&self.db_path).map_err(storage_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        transaction
+            .execute(
+                "UPDATE download_settings SET github_accelerator_url = ?1 WHERE singleton = 1",
+                params![settings.github_accelerator_url],
+            )
+            .map_err(storage_error)?;
+        transaction.commit().map_err(storage_error)?;
+        Ok(settings)
     }
 
     pub fn list_tasks(&self) -> Result<Vec<DownloadTask>, ServiceError> {
@@ -463,6 +505,22 @@ fn migrate_schema(connection: &Connection) -> Result<(), ServiceError> {
         .execute(
             "CREATE INDEX IF NOT EXISTS idx_download_tasks_created_at ON download_tasks(created_at DESC)",
             [],
+        )
+        .map_err(migration_sql_error)?;
+    connection
+        .execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS download_settings (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                github_accelerator_url TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(migration_sql_error)?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO download_settings (singleton, github_accelerator_url) VALUES (1, ?1)",
+            [DEFAULT_GITHUB_ACCELERATOR_URL],
         )
         .map_err(migration_sql_error)?;
     Ok(())

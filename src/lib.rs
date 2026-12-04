@@ -1,5 +1,6 @@
 mod client;
 mod endpoint;
+mod github_acceleration;
 mod protocol;
 mod server;
 mod service;
@@ -10,6 +11,9 @@ mod supervisor;
 
 pub use client::{ServiceClient, ServiceClientError};
 pub use endpoint::{read_endpoint, write_endpoint, Endpoint};
+pub use github_acceleration::{
+    accelerated_url, normalize_accelerator_url, DEFAULT_GITHUB_ACCELERATOR_URL,
+};
 pub use protocol::{
     negotiate, ErrorEnvelope, HandshakeRequest, ServiceCapabilities, ServiceError,
     ServiceHandshake, ServiceHandshakeResponse, ServiceReply, ServiceRequest, APP_ID, DATA_API,
@@ -21,7 +25,8 @@ pub use service::DownloadService;
 pub use service_cli::{parse_service_args, ServiceRunOptions};
 pub use standalone_service::StandaloneService;
 pub use storage::{
-    DownloadEventPayload, DownloadStatus, DownloadTask, MigrationOutcome, TaskStore,
+    DownloadEventPayload, DownloadSettings, DownloadStatus, DownloadTask, MigrationOutcome,
+    TaskStore,
 };
 pub use supervisor::{
     CommandServiceLauncher, ServiceLaunchSpec, ServiceLauncher, ServiceProcess, ServiceSupervisor,
