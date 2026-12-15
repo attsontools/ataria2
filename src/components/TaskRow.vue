@@ -41,6 +41,12 @@ const removable = computed(
     props.task.status === 'cancelled'
 );
 const pct = computed(() => Math.round(Math.min(Math.max(props.task.progress, 0), 100)));
+const speedLabel = computed(() => {
+  const speed = props.task.speed?.trim();
+  if (props.task.status !== 'running' || !speed) return '—';
+  const rate = speed.endsWith('/s') ? speed : `${speed}/s`;
+  return `下载速度 ${rate}`;
+});
 
 const terminal = computed(
   () =>
@@ -87,7 +93,7 @@ async function copyPath() {
     </header>
 
     <div class="meta tnum">
-      <span>{{ task.speed ? task.speed : '—' }}</span>
+      <span>{{ speedLabel }}</span>
       <span>{{ task.eta ? `ETA ${task.eta}` : 'ETA --' }}</span>
       <span class="pct">{{ pct }}%</span>
     </div>

@@ -497,18 +497,20 @@ fn event(
 
 fn parse_progress_line(id: &str, line: &str) -> Option<DownloadEventPayload> {
     static PROGRESS: OnceLock<Regex> = OnceLock::new();
-    let progress = PROGRESS
-        .get_or_init(|| Regex::new(r"\((\d+(?:\.\d+)?)%\)").expect("progress regex"))
-        .captures(line)?
-        .get(1)?
-        .as_str()
-        .parse::<f32>()
-        .ok()?;
+    let percentage =
+        PROGRESS.get_or_init(|| Regex::new(r"\((\d+(?:\.\d+)?)%\)").expect("progress regex"));
+    let speed = extract_token(line, "DL:");
+    let progress = match percentage.captures(line) {
+        Some(captures) => captures[1].parse::<f32>().ok()?,
+        // aria2 omits the percentage when the total size is unknown.
+        None if line.trim_start().starts_with("[#") && speed.is_some() => 0.0,
+        None => return None,
+    };
     Some(event(
         id,
         DownloadStatus::Running,
         progress,
-        extract_token(line, "DL:"),
+        speed,
         extract_token(line, "ETA:"),
         None,
         None,
