@@ -1,0 +1,23 @@
+name: Record PR approval
+# Only immutable event metadata. Never check out the PR or run code from it here.
+run-name: >-
+  approval/${{ github.event.number }}/${{ github.event.action }}/${{ github.event.label.name == 'reviewed' && 'reviewed' || '-' }}/${{ github.event.pull_request.head.sha }}/${{ github.event.pull_request.base.sha }}
+on:
+  pull_request_target:
+    branches: [main]
+    types: [labeled, unlabeled, synchronize, converted_to_draft, reopened, closed, edited]
+permissions: {}
+jobs:
+  record:
+    if: >-
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'reviewed') ||
+       (github.event.action == 'unlabeled' && github.event.label.name == 'reviewed') ||
+       github.event.action == 'synchronize' || github.event.action == 'converted_to_draft' ||
+       github.event.action == 'closed' || github.event.action == 'reopened' ||
+       (github.event.action == 'edited' && github.event.changes.base != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Save event identity in the run summary
+        run: printf '%s\n' "$GITHUB_WORKFLOW_REF" "$GITHUB_ACTOR_ID" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
