@@ -489,12 +489,17 @@ async fn default_download_directory_is_exposed_through_the_service() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn starting_a_download_persists_and_broadcasts_terminal_state() {
+async fn starting_a_download_broadcasts_speed_and_persists_terminal_state() {
     let root = tempfile::tempdir().unwrap();
     let runtime = root.path().join("aria2c");
     std::fs::write(
         &runtime,
-        "#!/bin/sh\nprintf '[#1 1MiB/2MiB(50%%) CN:4 DL:2MiB ETA:1s]\\r'\nprintf '11/14 10:00:00 [NOTICE] Download complete: /tmp/downloads/file.zip\\r'\n",
+        r#"#!/bin/sh
+printf '[NOTICE] diagnostic DL:99MiB\n'
+printf '[#1 512KiB/0B CN:1 DL:512KiB]\r'
+printf '[#1 1MiB/2MiB(50%%) CN:4 DL:2MiB ETA:1s]\r'
+printf '11/14 10:00:00 [NOTICE] Download complete: /tmp/downloads/file.zip\r'
+"#,
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
@@ -520,17 +525,24 @@ async fn starting_a_download_persists_and_broadcasts_terminal_state() {
         .await
         .unwrap();
     let id = started["id"].as_str().unwrap().to_string();
-    let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if event.id == id && event.status.as_str() == "completed" {
-                break event;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let collected = collect_task_events(&mut events).await;
+    assert!(collected.iter().all(|event| event.id == id));
+    let readings: Vec<_> = collected
+        .iter()
+        .filter(|event| event.status == DownloadStatus::Running)
+        .filter_map(|event| {
+            let speed = event.speed.as_deref()?;
+            Some((speed, event.progress, event.eta.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [("512KiB", 0.0, None), ("2MiB", 50.0, Some("1s"))]
+    );
 
+    let completed = collected.last().unwrap();
+    assert_eq!(completed.status, DownloadStatus::Completed);
+    assert_eq!(completed.speed, None);
     assert_eq!(completed.progress, 100.0);
     assert_eq!(
         completed.local_path.as_deref(),
